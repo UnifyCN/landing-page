@@ -1280,6 +1280,10 @@ function isActive(paths: string) {
     const ro = new ResizeObserver(remeasure);
     ro.observe(wrap);
     wrap.querySelectorAll(".nav-logo, .nav-right, .app-ctas").forEach((el) => ro.observe(el));
+    // A viewport resize must re-measure at once: the observer's deferred frame
+    // leaves the old breakpoint's offsets on the compact pill for one paint
+    // (a 1440 -> 320 resize pushed it past the right edge).
+    window.addEventListener("resize", measure, { passive: true });
     measure();
   }
 
