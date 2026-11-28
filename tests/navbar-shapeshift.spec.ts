@@ -68,6 +68,31 @@ test.describe("shapeshifting navbar, desktop", () => {
       }
     }
   });
+
+  test("the compact bar fits on the first frame after a desktop-to-phone resize", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.goto("/teer");
+    await scrollDown(page);
+    await page.waitForFunction(() => {
+      const nav = document.getElementById("nav-wrap")!;
+      const logo = nav.querySelector(".nav-logo")!;
+      const targetX = parseFloat(nav.style.getPropertyValue("--nav-dx-l"));
+      const logoX = new DOMMatrixReadOnly(getComputedStyle(logo).transform).m41;
+      return Math.abs(logoX - targetX) < 1;
+    });
+
+    await page.setViewportSize({ width: 320, height: 900 });
+    const geometry = await page.evaluate(async () => {
+      await new Promise(requestAnimationFrame);
+      const controls = [".nav-logo", "#nav-toggle"].map((selector) => {
+        const { left, right, width } = document.querySelector(selector)!.getBoundingClientRect();
+        return width > 0 && left >= 0 && right <= innerWidth;
+      });
+      return { pageWidth: document.documentElement.scrollWidth, controls };
+    });
+    expect(geometry).toEqual({ pageWidth: 320, controls: [true, true] });
+    await expect(page.locator(".nav-logo")).toHaveCSS("transition-duration", "0.5s");
+  });
 });
 
 test.describe("shapeshifting navbar, reduced motion", () => {
