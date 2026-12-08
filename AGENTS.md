@@ -1,4 +1,4 @@
-# Unify Landing Page — AGENTS.md
+# Unify Landing Page - AGENTS.md
 
 Marketing + content site for **Unify Social** — a newcomer settlement app for Canada (unifysocial.ca). This is a content-heavy, interaction-light Astro site. Not a full web app.
 
@@ -14,13 +14,15 @@ You are an incredibly talented, experienced polyglot with decades of practice in
 
 - **Astro 6** — `output: 'server'` with View Transitions (`ClientRouter` in BaseLayout)
 - **Tailwind CSS v4** — via `@tailwindcss/vite`. Design tokens live in `@theme` inside `src/styles/global.css`. No JS config file.
-- **Cloudflare Workers** — `@astrojs/cloudflare` adapter, deployed via Wrangler. CI in `.github/workflows/deploy.yml` (push to `main`).
+- **Cloudflare Workers** — `@astrojs/cloudflare` adapter, deployed via Wrangler. `.github/workflows/deploy.yml` builds, runs the e2e suite, and deploys on push to `main`, on a weekly schedule (Sundays 18:00 UTC, after the blog automation, so new posts reach the sitemap), and on manual run (`gh workflow run deploy.yml --ref main`). `.github/workflows/ci.yml` runs the same build + e2e on every pull request to `main` as the "Build and e2e" check. Both use the shared steps in `.github/actions/build-and-test`; change the steps there, not in the workflows.
 - **Resend** — transactional email for forms.
 - **Cloudflare Turnstile** — spam protection on forms.
 - **Zod** — input validation in API routes.
 - **Sanity CMS** — fully wired. Project `j4gu2dbr`, dataset `production`. Studio scaffold lives in `studio/` (deployed at `unify-landing.sanity.studio`). Frontend client in `src/lib/sanity/`. Body content rendered via `@portabletext/to-html`.
 - **Playwright** — dev dependency for visual QA (MCP server configured in `.mcp.json`).
+- **Supabase (read-only)** — `/events` reads `public.events` from the shared Unify app DB (`wrbauxutkysljmsqojts`, same DB as the mobile + web apps) over PostgREST with the publishable key (`src/lib/events/client.ts`; public-read RLS). All reads live in `src/lib/events/queries.ts`. This site never writes.
 - **PostHog** — analytics (MCP available, not yet instrumented in code).
+- **Google Analytics 4** — gtag.js (`G-RDVF45T3GX`) wired in `BaseLayout.astro` head, gated on `import.meta.env.PROD` (no localhost dev traffic). Auto pageview is disabled (`send_page_view: false`) and a manual `page_view` is fired on every `astro:page-load` — required because `<ClientRouter />` navigations are client-side and GA4's default tracking would only ever count the initial load.
 - **Node >= 22.12.0** (see `package.json`).
 
 ---
@@ -33,6 +35,8 @@ You are an incredibly talented, experienced polyglot with decades of practice in
 | `npm run build`         | Production build                          |
 | `npm run preview`       | Preview prod build locally                |
 | `npm run generate-types`| Wrangler types for Cloudflare env         |
+| `npm run test:e2e`      | Playwright e2e smoke tests                |
+| `npm run test:e2e:ui`   | Playwright tests in interactive UI mode   |
 | `npx wrangler deploy`   | Deploy to Cloudflare Workers              |
 | `cd studio && npx sanity dev`    | Local Studio at http://localhost:3333    |
 | `cd studio && npx sanity deploy` | Deploy Studio to unify-landing.sanity.studio |
@@ -47,7 +51,8 @@ src/
 ├── pages/
 │   ├── index.astro              # Homepage — imports sections in order
 │   ├── about.astro
-│   ├── community.astro
+│   ├── _community.astro         # ARCHIVED (unrouted); /community 301s to /events
+│   ├── events/                  # SSR: index (agenda) + [event] (<id>-<slug> detail)
 │   ├── contact.astro
 │   ├── partners.astro
 │   ├── partners/[slug].astro    # Static detail pages from src/lib/partners.ts
@@ -131,8 +136,8 @@ This is non-negotiable. No UI work happens without both skills active. Stack the
 - Default to server-rendered HTML. Avoid unnecessary client JS.
 - Use islands ONLY when interactivity is needed (FAQ accordion, form handler, mobile menu, product overview tabs).
 - View Transitions are wired globally — preserve them. Navbar uses `transition:persist`; body bg swap is handled via `astro:before-swap` in BaseLayout.
-- **All static pages must `export const prerender = true`** so they bake to HTML at build time and are served from the Cloudflare CDN edge. The repo had every page hitting the worker on every request before this — TTFB on every navigation. Currently prerendered: `/`, `/about`, `/community`, `/contact`, `/partners` (+ all `/partners/[slug]` via `getStaticPaths`), `/resources` (+ all `/resources/[slug]`). SSR retained for `/blog/*` (live Sanity fetch) and `/api/*`. There are no local `/privacy` or `/terms` routes — the Footer links those to external Notion pages (see the Footer section).
-- **Scroll-reveal observers must wrap in `astro:page-load`**, not run at module top-level. With ClientRouter, module scripts only execute once on initial load — on subsequent View Transition navigations the new DOM exists but the old observer is still attached to the detached previous DOM, leaving the section stuck invisible. This is exactly what bit CTABand. Pattern: wrap observer setup in a function, register it with `document.addEventListener("astro:page-load", initFn)`, and add a class-based guard at the top of the function to prevent duplicate registration when the script re-runs.
+- **All static pages must `export const prerender = true`** so they bake to HTML at build time and are served from the Cloudflare CDN edge. The repo had every page hitting the worker on every request before this — TTFB on every navigation. Currently prerendered: `/`, `/about`, `/contact`, `/partners` (+ all `/partners/[slug]` via `getStaticPaths`), `/resources` (+ all `/resources/[slug]`). SSR retained for `/blog/*` (live Sanity fetch), `/events/*` (live Supabase fetch), `/api/*` and `404.astro` (it must be SSR: `/blog/[slug]` and `/events/[event]` reach it with `Astro.rewrite("/404")`, and a rewrite cannot target a prerendered page). There are no local `/privacy` or `/terms` routes — the Footer links those to external Notion pages, see the Footer section below.
+- **Anything that binds to the DOM at load time must wrap in `astro:page-load`**, not run at module top-level. With ClientRouter, module scripts only execute once on initial load — on subsequent View Transition navigations the new DOM exists but the old handler/observer is still attached to the detached previous DOM, leaving the feature dead. Pattern: wrap the setup in a function, register with `document.addEventListener("astro:page-load", initFn)`, and add a data-attribute guard on the root element (e.g. `el.dataset.fooBound === 'true'`) so it doesn't double-bind on the initial load (where both the inline script body and the page-load event fire). This trap has bit, in order: scroll-reveal observers (CTABand), the FAQ accordion click handler (`FAQ.astro`), and **Turnstile widget rendering on both forms** — Turnstile's `api.js` auto-renders `.cf-turnstile` divs only on initial DOM-ready, so `ContactForm.astro` and `BecomePartner.astro` explicitly call `window.turnstile.render()` from inside their `astro:page-load` init function whenever the widget div has no rendered `<iframe>` child yet.
 
 ### Tailwind v4
 
@@ -149,6 +154,7 @@ This is non-negotiable. No UI work happens without both skills active. Stack the
 - **All GROQ queries** belong in `src/lib/sanity/queries.ts` — never inline them in pages/components.
 - **All query result types** in `src/lib/sanity/types.ts`. No `any` in shared code.
 - **Sorting**: posts sort by `publishedAt desc` so the newest published post is always the featured slot. The `order` field is unused (kept in schema for backwards compat with migrated docs).
+- **Categories**: `post.category` is a required single-value string (10 options). The canonical list lives in `src/lib/blog-categories.js` (plain JS so the Studio schema, the frontend, and the Node scripts all import the same file - never add a second list). Values are stored in Sanity; renaming one needs a backfill (`scripts/backfill-post-categories.mjs` is the pattern). `/blog` renders one chip per category and pre-applies `?category=` server-side (canonical stays `/blog`); posts with a missing/unknown value fall back to `others`. Tie-break rule for editors and the automation: audience wins - a post for international students is `international-students` even if it is about banking or jobs.
 - **Body field** allows `block`, `image`, and `table` types. Tables use `@sanity/table` plugin (cells = plain strings, first row = header).
 - **Migrated tables** (from the original markdown) use `@portabletext/markdown` shape (cells with nested Portable Text + `headerRows` count). The renderer in `src/pages/blog/[slug].astro` detects format via `typeof rows[0].cells[0] === 'string'` and handles both.
 - **Studio plugins installed**: `@sanity/table` (table editor), `sanity-plugin-media` (media library), `sanity-plugin-iframe-pane` (live preview pane). Live preview shows the **published** version — drafts won't render until published. Full draft preview = future task.
@@ -163,9 +169,13 @@ This is non-negotiable. No UI work happens without both skills active. Stack the
 - Do NOT introduce auth, a database, or new API routes unless explicitly requested.
 - `from` address must be `contact@noreply.unifysocial.ca` — the verified subdomain in Resend. `@unifysocial.ca` root is NOT verified and will 403.
 - Turnstile tokens are one-time use. After any non-success response, client JS must call `window.turnstile.reset()`. Both `ContactForm.astro` and `BecomePartner.astro` already do this.
+- Turnstile widget config (site key `0x4AAAAAADBIS8MIXH2FQDoH`) is shared by both forms. Allowed hostnames live in CF dashboard → Turnstile → "Unify Landing Page" widget: currently `unifysocial.ca` and `unify-landing-page.wild-recipe-8e20.workers.dev`. If www starts showing "Unable to connect to website", add `www.unifysocial.ca` there.
 
 ### SEO
 
+- **Lengths are enforced:** titles at most 60 characters, descriptions at most 160 (`tests/seo-meta.spec.ts` checks every page; hubs must be 50-60 and under 160). For pages built from data use `fitTitle()` / `pickDescription()` / `fitDescription()` from `src/lib/seo/meta.ts` with shorter fallbacks, or a hand-written `seoDescription` in the data file (`partners.ts`, `resources.ts`). Never let a template interpolate free text into a description without one of these.
+- Each guide hub has one primary query its title, H1 and first paragraph lead with; the mapping is in `~/Unify/seo-targets.md` (outside the repo). Change a hub's title or lead against that list, not by feel.
+- `HowTo` JSON-LD (`src/lib/seo/howToLd.ts`) only where the page shows numbered steps, generated from the same data the page renders (`/new-to-canada`, `/drivers-licence`). Google shows no HowTo rich result any more; it is for other readers of the markup.
 - Every page: proper `<title>`, meta description, semantic HTML (`<section>`, `<article>`, `<nav>`), correct heading hierarchy (one `<h1>`), clean URLs.
 - Optimize for newcomer / immigrant / settlement keywords. Do NOT keyword-stuff or harm readability.
 
@@ -174,6 +184,20 @@ This is non-negotiable. No UI work happens without both skills active. Stack the
 - Use Web standards (`fetch`, `crypto.subtle`) — avoid Node-only APIs.
 - Secrets via Wrangler (`wrangler secret put`) or `.dev.vars` locally. Access via `env` from `cloudflare:workers` (see `src/pages/api/contact.ts`).
 - Watch bundle size. Prerender static routes with `export const prerender = true` where SSR isn't needed.
+- **Performance setup (Sept 2026 pass, see PR "perf: mobile loading"):**
+  - Page CSS is inlined into the HTML (`build.inlineStylesheets: 'always'` in `astro.config.mjs`) — no render-blocking stylesheet requests.
+  - `public/_headers` sets browser caching: `/_astro/*` and `/fonts/*` immutable for a year, `/assets/*` and favicons a week. Without it everything shipped `max-age=0`.
+  - `src/middleware.ts` edge-caches SSR pages (`/events*`, `/blog*`) in the Workers Cache API for the page's `s-maxage` (5 min). Cloudflare does not cache Worker responses on its own. Responses carry `X-Edge-Cache: HIT|MISS`. The Sanity Studio preview iframe (`Sec-Fetch-Dest: iframe`) bypasses it. A new SSR route only gets cached if it sets an `s-maxage` header and matches `CACHEABLE`.
+  - Sanity images on the page go through `responsiveImage()` in `src/lib/sanity/client.ts` (`auto=format` + `srcset`); keep plain `urlFor` only for OG/JSON-LD.
+  - Homepage demo videos are `preload="none"`; `Journey.astro` warms each one a screen before it scrolls in.
+- **Image and analytics pass (Oct 2026, audit fix 7):**
+  - `scripts/build-brand-images.mjs` generates the small AVIFs: the logo (`new-unify-logo-168.avif`, used through `BrandLogo.astro` with the 256px PNG as `<picture>` fallback), every partner logo (at most 160px tall, from the PNG beside it), and the hero phone at 380 and 760px. It also writes `src/lib/partner-logos.generated.ts`. Rerun it after changing any of those sources; never hand-edit the generated file.
+  - **No `<img>` points straight at an AVIF.** Safari 15 and older cannot decode it and showed alt text. Every AVIF has a WebP of the same name beside it (the script writes both) and is served as `<picture class="contents"><source srcset={avif} type="image/avif" /><img src={webpFallback(avif)} ... /></picture>` (`src/lib/image-fallback.ts`). `class="contents"` keeps the image laid out as before, and `picture > source { display: none }` in `global.css` is required with it: without that rule the `<source>` becomes an empty flex item and picks up the parent's gap. Video `poster` images are the exception (a poster cannot have a fallback). Guarded by `tests/avif-fallback.spec.ts`, which turns AVIF off in Chromium.
+  - **Every `<img>` on the home page carries `width` and `height`** (`tests/perf-images.spec.ts`). Partner logos get theirs from `partnerLogoSize(logo)`; without them the home strip laid out at zero width and shifted as logos arrived (CLS 0.125). When CSS caps an image with `max-height`, also set `height: auto` (see `.hero-phone`) so the attributes give the ratio without changing the box.
+  - The hero phone's `srcset`/`sizes` live in `src/lib/hero-image.ts`, shared with the `<link rel="preload">` in `index.astro`. They must match or the browser downloads two files.
+  - `gtag.js` is not fetched from `<head>` markup any more: `BaseLayout.astro` sets up `dataLayer` immediately and requests the library right after first paint at low priority. Do not push it later (window load, idle): visitors who click straight through to the web app would leave before it loads and their page view would be lost. The script also sets `window.gtag`; `define:vars` wraps it in a function, so without that line every `window.gtag?.()` call (SearchWebAppCTA) silently did nothing, which is how PR #21's CTA events went unsent until Oct 2026.
+  - Event covers are hotlinked from partner sites at full size, so all of them are `loading="lazy"` + `fetchpriority="low"` with `width`/`height`; only the header photo is eager.
+  - **Event covers are resized by Cloudflare Image Transformations** (`src/lib/events/cover-image.ts`): in production a cover from one of the five hosts in `COVER_TRANSFORM_HOSTS` becomes `/cdn-cgi/image/width=…,quality=75,format=auto,fit=scale-down/<url>` with a `srcset` per slot (row, feature, detail). Other hosts are served as is. The `sizes` in `COVER_SLOTS` are the cropped source width (box height x 2, because covers are about 2:1 shown with `object-fit: cover`), not the box width: change them together with the `.ec-media` / `.ed-cover` CSS. Only on the `unifysocial.ca` host (`coverTransformsEnabled`), so not on workers.dev or `astro preview`. **It depends on two dashboard settings** (Images > Transformations > unifysocial.ca): transformations enabled, and those hosts listed under Sources > Specified origins (never "Any origin": that would make the zone an open image proxy). A refused transformation (403) makes the `<img>`'s inline `onerror` load the original once, so a missing setting costs speed, not the picture. Add a new feed host to the list and to the dashboard together. Off under `astro dev` (`/cdn-cgi/image` does not exist there).
 
 ---
 
@@ -205,6 +229,14 @@ For multi-step work, state plan + verification per step:
 
 - Figure out the root cause instead of throwing random things at the wall.
 - When stuck, use the `investigate` or `systematic-debugging` skill.
+
+## Testing
+
+Lean Playwright e2e smoke layer in `tests/` (config: `playwright.config.ts`). Run with `npm run test:e2e` (`:ui` for the debugger). It runs against `npm run dev`, runs on every pull request (`ci.yml`), and gates the Cloudflare deploy — a failing test blocks the `deploy.yml` job, including the weekly scheduled one.
+
+It is **not** a full suite (this is a content-heavy, interaction-light site). It guards exactly two things: the **View-Transition re-binding bug class** (`tests/view-transitions.spec.ts` — islands wired via `astro:page-load` that have repeatedly broken on client-side nav) and the core interactive islands (smoke routes, FAQ accordion, mobile nav, both forms). No Turnstile/Resend network is hit — form tests assert render, binding-guard attributes, and Zod `fieldErrors` only.
+
+**Rule:** when you add a new interactive island, or rename a binding-guard attribute (`data-nav-bound`, `data-faq-bound`, `data-cf-bound`, `data-bp-bound`, `data-ah-carousel-init`, `data-bf-bound` (blog filter), `data-rv-bound` (resources filter), `data-ev-bound` (events agenda), `data-nc-bound` (new-to-canada checklist), `data-partners-bound` (home partners)), add or update its spec in the same change.
 
 ## Push Back
 
@@ -244,7 +276,7 @@ Say no if you see:
 ### Fonts
 
 - **Aileron** — self-hosted woff2 in `public/fonts/`. Light (300), Regular (400), SemiBold (600), Bold (700). Body + display.
-- **Figtree** — Google Fonts. CTA buttons and UI elements only.
+- **Figtree** — self-hosted variable woff2 (`public/fonts/Figtree-latin{,-ext}.woff2`, weights 400–600, OFL). CTA buttons and UI elements only. Do NOT go back to the Google Fonts stylesheet: it blocked first paint by ~0.8s on mobile.
 
 ### Breakpoints
 
@@ -304,10 +336,11 @@ The navbar pill is a **liquid-glass** element — translucent white pill with re
 - Top-gloss highlight via `::before` with `mix-blend-mode: overlay` and a 35%→0% white gradient — the "wet" look
 - On scroll (`.is-scrolled`): background opacity bumps to 0.85→0.65 and shadows deepen slightly. Never becomes opaque.
 - Logo height: `h-10` (40px), generous left padding inside the pill
-- Logo is a plain `<div>`, NOT a link. Clicking does nothing. Asset: `/assets/logo/new-unify-logo-256.png` (the new starburst). The old `logo-with-name.{png,avif}` files are vestigial.
-- Logo and "Download Unify" CTA must NOT feel cramped — if anything feels tight, increase padding first
-- CTA: `bg #171616`, `hover #D84A29`, transition `0.2s`, label "Download Unify" + `→`, links to App Store in a new tab
-- Nav links (order): Home | About | Community | Partners | Blog | Resources | Contact
+- Logo is a plain `<div>`, NOT a link. Clicking does nothing. Rendered by `BrandLogo.astro` (168px AVIF, PNG fallback). Source asset: `/assets/logo/new-unify-logo-256.png` (the new starburst, regenerated from the trimmed master — see the Favicon set section for the regeneration workflow). The old `logo-with-name.{png,avif}` files in the same folder are vestigial.
+- Logo and the CTAs must NOT feel cramped - if anything feels tight, increase padding first
+- CTAs (variant B, Oct 2026): an outlined **"Get the app"** (phone icon + caret, `#get-app-trigger`, `data-app-cta="store"`) and a filled **"Open web app"** (`bg #171616`, `hover #D84A29`, `->`, `app.unifysocial.ca` with navbar UTM). URLs from `src/lib/app-links.ts`. On desktop (`html[data-platform="web"]`) "Get the app" is a disclosure (`role="button"`, `aria-expanded`) that opens an opaque panel under it: title, QR code to `/download`, both store badges (`StoreBadges` at `--badge-font: 0.8rem`), and a one-line note. Escape (focus returns to the trigger), an outside click, focus leaving it, opening a nav dropdown, or a navigation closes it. On an iPad (`ios` at >=1024px) it is a plain link that BaseLayout points at the App Store (no caret, no panel); without JS it goes to `/download`. In the mobile overlay both are stacked buttons: the store link ("Get the app", `data-store-link`) is filled and first on iPhone and Android, the web app is filled and first otherwise; only `order` and paint swap. `#mobile-nav` scrolls (`overflow-y: auto`) because two CTAs plus the note do not fit under the links on short phones. `CTABand.astro` uses the same attribute. Guarded by `tests/app-ctas.spec.ts`.
+- Nav links (order): Home | About ▾ (Partners, Contact) | Events | Resources ▾ (Blog) | Guides ▾ (the nine hubs from `src/lib/guide-hubs.ts`; Guides goes last, per Luis 2026-10-06, and its wide menu is right-aligned so it stays on screen). That is five top-level tabs, the maximum: the pill is ~986px at the 1024px breakpoint, so "Find Services" would have to replace one. Guides has no page of its own; the tab goes to the home page index (`/#guides`). A `wide` parent gets a two-column menu on desktop and a folded `<details>` group in the mobile overlay (opened automatically on a guide page). A dropdown parent still links to its own page; its caret button opens the menu (keyboard/touch), hover opens it for pointers, and the parent reads active on its children's pages (`data-match`). Mobile overlay lists children indented under their parent.
+- Full inline nav from **1024px** (`--breakpoint-nav-full`, navbar only); the rest of the site keeps desktop = 1400px.
 - Mobile: hamburger at ≤1399px, full overlay with stacked links + CTA
 
 ---
@@ -316,10 +349,10 @@ The navbar pill is a **liquid-glass** element — translucent white pill with re
 
 White background, top + bottom hairline borders. Three-column grid at tablet+ (`2fr 1fr 1fr`).
 
-- **Brand column:** `/assets/logo/new-unify-logo-256.png` (the new starburst, same asset the navbar uses) at `h-14`, links to `/`. Tagline: "An all-in-one mobile companion for newcomers in Canada. Built in Vancouver, with newcomers, for newcomers." Below: row of 38px round social pills with hairline border that fill brand-red on hover.
-- **Navigate column:** Home | About | Community | Blog | Contact (5 links — still narrower than the 7-link navbar; Community gives the otherwise-orphaned `/community` page an inbound link from every page).
-- **Legal column:** Privacy Policy and Terms of Service → **external Notion-hosted pages** (URLs hardcoded in `Footer.astro` `legal[]`), opened in a new tab via `target="_blank" rel="noopener noreferrer"`. There are no local `/privacy` or `/terms` routes — Notion is the single source of truth.
-- **Bottom bar:** `© 2026 Unify Social` — plain text, no dash, NOT a link.
+- **Brand column:** the starburst logo through `BrandLogo.astro` (same as the navbar) at `h-14`, links to `/`. Tagline: "An all-in-one mobile companion for newcomers in Canada. Built in Vancouver, with newcomers, for newcomers." Below: row of 38px round social pills with hairline border that fill brand-red on hover.
+- **Navigate column:** Home | About | Events | Blog | What's New | the guide hubs (all nine, including Who Is a Newcomer) | Contact. Events replaced Community (Sept 2026) when `/community` was archived.
+- **Legal column:** Privacy Policy and Terms of Service redirect to **Notion-hosted canonical pages** (URLs hardcoded in `src/components/common/Footer.astro` `legal[]`). They open in a new tab via `target="_blank" rel="noopener noreferrer"`. Don't re-add local `/privacy` or `/terms` routes — Notion is the single source of truth so legal copy doesn't drift across surfaces.
+- **Bottom bar:** `© 2026 Unify Newcomer Support Society` (the registered legal name) on the left, `Unify Social is a non-profit.` on the right - plain text, no dash, NOT links. The legal name also lives in `organizationLd.ts` (`legalName`), `public/llms.txt`, the About hero, and the "Is Unify free" FAQ; keep them in sync.
 
 Socials:
 - Instagram: https://www.instagram.com/unifysocial.ca/
@@ -331,73 +364,20 @@ Socials:
 
 ## Section Notes (homepage) — load-bearing, do not revert
 
-Homepage section flow today: `Hero → Partners → PlatformBand → Journey → FAQ`. No `Problem`, no `ProductOverview`, no `CTABand` on the homepage.
+Homepage flow: `Hero → Partners → PlatformBand → Journey → GuideHubs → FAQ`. No `Problem`, `ProductOverview`, or `CTABand` on the homepage. `Problem.astro` and `ProductOverview.astro` still exist on disk but are intentionally retired — do NOT re-import them. The dead vertical-timeline CSS inside `Journey.astro` is in the same bucket.
 
-`src/components/sections/Problem.astro` and `ProductOverview.astro` still exist on disk but are **intentionally retired** — not imported by any page. Safe to delete in a cleanup pass; do NOT pull them back into the homepage. The dead vertical-timeline CSS still living inside `Journey.astro` is in the same bucket.
-
-### Hero
-
-- White section background. Use two equal columns from 810px with `minmax(0, 1fr)`. At desktop widths use `gap: 2rem` and `padding: 0 5rem`.
-- **Rating pill:** white pill with a hairline border, five amber stars (`#F5A623`), and "Rated **<value>** by **<count>+** newcomers" (numbers from `src/lib/app-rating.ts`).
-- **H1:** plain string "The all-in-one newcomer settlement platform". Use weight 700, `clamp(2.5rem, 7.5vw, 5.5rem)` below 810px, and `clamp(2.5rem, 6vw, 5.5rem)` from 810px. Use `line-height: 1.02`, `var(--tracking-display)`, and `text-wrap: balance`. Keep "all-in-one" on one line. Do not add styled spans.
-- **Description:** "Unify makes settling in Canada simpler, clearer, and more connected. Now available on iOS and web." Use `color-muted` and `max-width: 44ch`.
-- **CTA row:** `WebAppBadge` links to `https://app.unifysocial.ca`. The App Store badge is 52px high and opens in a new tab. Keep the "No credit card required" note.
-- **Social proof:** five overlapping circular avatars (JP, MA, LO, RN, +), followed by "Join 450+ newcomers settling in Canada". Use 32px avatars on mobile and 36px from tablet widths.
-- **Hero image:** Savar selected option C on 2026-10-07. It shows a desktop browser window beside an iPhone. Use a `<picture>` with AVIF candidates at 724px and 1448px and matching WebP fallbacks. Share `srcset` and `sizes` with the head preload through `src/lib/hero-image.ts`. Preserve transparency and the 4:3 ratio. Use `loading="eager"`, `fetchpriority="high"`, explicit dimensions, `width: 100%`, `max-width: 42rem`, and `height: auto`. The separate PlatformBand still uses the original phone asset.
-- **Animations:** rating 0.1s, H1 0.22s, description 0.36s, CTA 0.46s, social proof 0.56s, and devices 0.2s via `hero-device-in`. Disable the hero animations for reduced motion.
-- App Store badge → https://apps.apple.com/ca/app/unify-newcomer-support/id6754875762 (new tab).
-- **Do not add a glow or an extra shadow filter to the hero image.** Option C contains its shadows. A glow in the navbar blur region previously caused slow scrolling.
-
-### Partners
-
-- White bg. Centered "Our Partners" label, then a CSS-only horizontal marquee.
-- 18 partner logos doubled in markup so the loop seams. `animation: marquee 40s linear infinite` translating `0 → -50%`.
-- Mask-gradient fade edges (transparent → black 10% → black 90% → transparent). Track pauses on `:hover`. Logos: 56/64/72px (mobile/tablet/desktop), `opacity: 0.85` default, lifts to 1 + `translateY(-2px)` on hover. `prefers-reduced-motion: reduce` stops the animation.
-
-### Platform band — "One platform. Every device."
-
-- White section bg with a single warm-cream rounded card (`#f3ecd9`). Sits **between Partners and Journey** (directly above "Core Features"). Repositions Unify as web **+** mobile now that the web app at `app.unifysocial.ca` is live.
-- Eyebrow "WEB + MOBILE" (brand-red), H2 "One platform. Every device.", body copy, then **two equal CTAs**: a dark "Launch web app →" button (`var(--font-ui)`, → `https://app.unifysocial.ca`, same tab, hovers brand-red) + the App Store badge at matched height.
-- **Device cluster:** a CSS browser window (traffic-light dots + an `app.unifysocial.ca` URL pill) showing the web Social feed (`/assets/screenshots/web/social-feed.avif`), with the original framed Learn phone (`/assets/screenshots/learn-hero.avif`) overlapping the bottom-right. Use drop-shadows only. Do not add backdrop-filter because the navbar uses the page's blur budget.
-- Scroll-reveal wired through `astro:page-load`, guarded by `data-platform-bound`; covered by `tests/platform-band.spec.ts`. Component: `src/components/sections/PlatformBand.astro`.
-
-### Journey — "Key Benefits"
-
-- White bg. Centered eyebrow pill "Core Features" + H2 "Key Benefits" (centered, `font-size: 2.25rem` mobile / 3.25rem desktop).
-- Three feature blocks (default text-left / visual-right; `feature-block--reverse` swaps for the middle one):
-  1. **Checklist** — warm cream card (`#f5eeda`) with cream/peach decorative blobs, dark dot in pill, "Your Canadian checklist, personalised to you." H3, three bulleted benefits with dark-circle check icons, "See a sample checklist →" link. Image: `/assets/screenshots/checklist.avif`.
-  2. **AI Companion** (reversed) — blue-grey card (`#e9ecf6`) at `aspect-ratio: 447 / 558`, `padding: 0`, no decorative blobs (image is self-contained composition). Blue accents (`#5a6fbf`). Image: `/assets/phone-ai.avif`, `object-fit: cover`.
-  3. **Community** — warm peach card (`#f5e6d2`) with peach decorative blobs, brand-red pill + dot + link. Image: `/assets/screenshots/community.avif`.
-- Reveal pattern: `body.js-ready .feature-block { opacity:0; translateY(32px) }` → `.visible` flips on at threshold 0.12. Observer wired through `astro:page-load`.
-
-### FAQ
-
-- White bg. Centered "FAQ" eyebrow pill + "Frequently Asked Questions" headline.
-- Card: white, `border: 1px solid rgba(23,22,22,0.10)`, `border-radius: 18px`. Open state deepens border + adds soft shadow.
-- Toggle: dark square (`bg-text`, `border-radius: 10px`) with a `+` icon. Rotates **45° to an X** and switches to brand-red when open. (Not a chevron.)
-- Native `<details>/<summary>` with `e.preventDefault()` and JS-driven `max-height` between `0` and `scrollHeight`; sets `max-height: none` after the open transition so dynamic content reflows.
-- Answer rendered via `set:html`. Custom prose: 0.9375rem body, 1.7 line-height, brand-red `–` bullet markers.
-- Questions (exact copy — no "Social" suffix):
-  1. What is Unify?
-  2. Who is Unify best for?
-  3. How do I connect with other newcomers on Unify?
-  4. What workshops does Unify offer, and how can I join one?
-  5. Is Unify free to use?
-
-### CTABand (used on About / Community / Contact / Partners — NOT on the homepage)
-
-- Background: `var(--color-ink)` (dark, NOT white)
-- Two-column flex at tablet+. Headline: "Stop guessing." / "Start settling." (white, italic brand-red "Start settling.")
-- Eyebrow: "Ready to get started?" (brand-red, uppercase)
-- Button: "Download the App Now" → App Store URL, brand-red bg with red-glow on hover
-- Decorative `blob-8.svg` bottom-right, low opacity
-- Scroll fade-up via IntersectionObserver + `.js-ready` progressive enhancement
+- **Hero** — white bg, one column on phones, two equal columns (`minmax(0, 1fr)` each) from 810px. Rating pill "Rated <value> by <count>+ newcomers" (numbers from `src/lib/app-rating.ts`, the one place to update them), single plain-string H1 "The all-in-one newcomer settlement platform" (no styled spans / italic brand-red word), sub, CTA row (`WebAppBadge` + `StoreBadges`, placement `hero`: App Store and Google Play, all 52px; a phone sees only its own store, on one line with the web app, scaled by `--badge-font` in `global.css` below 480px), 5-avatar social-proof row, the web plus phone image `hero-web-mobile-c` at 724 and 1448w (`img.hero-devices`, `loading="eager"`, srcset/sizes in `src/lib/hero-image.ts`). Staggered CSS-keyframe reveals. Spec `tests/hero.spec.ts`. The #37 hero (logo ring, seven languages) was reverted per Savar (Oct 2026); its Learn screen still feeds PlatformBand. **No glow gradient behind the phone** — it sat under the navbar's `backdrop-filter` zone and caused scroll lag; drop-shadow only, do NOT re-add it.
+- **Partners** — white bg, "Built with N partners." (N is `partners.length`) above a calm grid of every partner logo (3 columns on phones, 6 from 810px). Each tile is an `<a>` to `/partners/[slug]`; hover or keyboard focus lifts the logo and shows what kind of partner it is (from `category`), touch screens show it always. The array is `import { partners } from "../../lib/partners"` (same source as `PartnersGrid.astro`). Load-in: when the grid is below the fold on load, the logos start as the six arms of the Unify logo and settle into the grid the first time it scrolls into view (transform and opacity only, plays once, skipped with reduced motion or when already on screen). Island guard `data-partners-bound`, spec `tests/partners-wall.spec.ts`.
+- **Journey ("Key Benefits")** — white bg, eyebrow "Core Features" + centered H2. **Four** feature blocks: Checklist (cream `#f5eeda`) / AI Companion (blue-grey `#e9ecf6`, reversed) / Community (peach `#f5e6d2`) / Learn (yellow-green `#ecf0c2`, reversed). Each card holds a transcoded H.264 phone demo from `public/assets/demos/` (`checklist-tab-demo.mp4`, `ai-tab-demo.mp4`, `social-tab-demo.mp4`, `learn-tab-demo.mp4`) — sources are HEVC `.mov` originals, transcoded with macOS `avconvert --preset Preset1920x1080` (no ffmpeg needed). Each `<video>`'s `poster=` MUST point to the demo's actual frame 0 at `public/assets/demos/posters/<demo-name>.avif` — when poster pixels match the first decoded frame the play-start swap is invisible; an off-brand screenshot poster (the prior state) produced a visible flash. Regenerate posters whenever a demo is re-recorded: AVFoundation Swift one-liner (`AVAssetImageGenerator.copyCGImage(at: .zero …)`) → PNG → Sharp `avif({ quality: 55 })`. The Community card's `transform: scale(1.09)` applies to the poster too, so a frame-0 extract stays matched automatically. **Card `aspect-ratio` MUST match each clip's native ratio** so `object-fit: cover` never crops the phone — base is 3:4 (matches the first three 810×1080 clips); `--learn` overrides to `4 / 5` for its 864×1080 clip. At desktop **≥1280px** the grid switches from `1fr 1fr` to `auto minmax(0, 560px)` + `justify-content: center` (reversed swaps the columns) so the text+card pair sits as a centred unit and the middle gap collapses to just `column-gap`. Community gets two extra knobs: `.feature-text { max-width: 26rem }` to keep its short heading from floating away from the card, and `transform: scale(1.09); transform-origin: top center` on its `.feature-card-img` to crop the ~92px of empty whitespace below the phone in the `social-tab-demo` recording (until that clip is re-framed to fill the frame the way the other three do). IntersectionObserver reveal wired through `astro:page-load`.
+- **GuideHubs** (`src/components/sections/GuideHubs.astro`, `id="guides"`) — numbered index of the nine guide hubs, the first (the checklist) spanning the row. Static, no script. It is the navbar "Guides" tab's target (`/#guides`). The list comes from `src/lib/guide-hubs.ts`, which also feeds the navbar menu and the 404 page: add a hub there once.
+- **FAQ** — white bg, native `<details>` accordion with JS-driven `max-height` animation and a dark `+`-to-`X` toggle (not a chevron). 5 questions; Q&A copy lives in `src/components/sections/faqs-data.ts`.
+- **CTABand** — dark (`var(--color-ink)`) band used on About/Events/Contact/Partners, **NOT the homepage**. "Stop guessing. / Start settling." headline, two stacked equal-width buttons ("Open Unify in your browser" + "Download the App Now"; the brand-red one follows `html[data-platform]`, see the Navbar notes), scroll fade-up via IntersectionObserver. The buttons stay stacked at every width: beside the headline the column is only ~270-290px at 810px and at ≥1400px.
 
 ---
 
 ## MCP / External Tooling
 
-- **Playwright MCP** (`.mcp.json`) — headless visual QA. Restart Codex after changes to `.mcp.json`.
+- **Playwright MCP** (`.mcp.json`) — headless visual QA. Restart Claude Code after changes to `.mcp.json`.
 - **Sanity MCP** — use `list_sanity_rules`, `get_schema`, `search_docs` before writing any Sanity code. `astro` rule + `groq` rule are the ones to load here.
 - **PostHog MCP** — scoped to "Default project" in org "Unify Social" (id `019a94a4-9861-0000-3b1e-bd4e8d515177`). Project timezone: America/Vancouver. Person-on-events mode is on.
 
@@ -415,45 +395,69 @@ TURNSTILE_SECRET_KEY=...
 CONTACT_TO_EMAIL=contact@unifysocial.ca
 ```
 
-For production: `wrangler secret put <NAME>` or Cloudflare dashboard.
+For production: `wrangler secret put <NAME>` or Cloudflare dashboard. As of 2026-05-13, `RESEND_API_KEY` and `TURNSTILE_SECRET_KEY` are set on the production worker; `CONTACT_TO_EMAIL` is unset and falls back to the `contact@unifysocial.ca` default in `src/pages/api/contact.ts:63`.
 
-Both forms share the real Turnstile site key `0x4AAAAAADBIS8MIXH2FQDoH` (in `ContactForm.astro` and `BecomePartner.astro`). Allowed hostnames are managed in the CF dashboard → Turnstile → "Unify Landing Page" widget (currently `unifysocial.ca` and the `*.workers.dev` test URL). `RESEND_API_KEY` + `TURNSTILE_SECRET_KEY` are set on the production worker.
+---
 
-**Pre-launch checklist:**
-1. ~~Replace Turnstile placeholder site key~~ — **done**: both forms use the real shared key `0x4AAAAAADBIS8MIXH2FQDoH`.
-2. Add DMARC DNS record to `unifysocial.ca` — **Savar's job** (he manages the DNS):
-   - Type: `TXT` | Name: `_dmarc` | Value: `v=DMARC1; p=none; rua=mailto:contact@unifysocial.ca`
-   - Without this, Google silently drops emails from `noreply.unifysocial.ca`.
-3. Optional: verify `unifysocial.ca` root domain in Resend to send `from: @unifysocial.ca` instead of `@noreply.unifysocial.ca`.
+## Infrastructure
+
+- **Domain**: `unifysocial.ca` + `www.unifysocial.ca`, registered at **CanSpace** (keep auto-renew + Registrar Lock on). Both proxied to the worker.
+- **DNS host**: Cloudflare (zone `unifysocial.ca`). Nameservers `graham.ns.cloudflare.com` + `ulla.ns.cloudflare.com` must stay set at CanSpace — reverting them takes the site down.
+- **Hosting**: Cloudflare Worker `unify-landing-page`, bound to apex + www via Custom Domains. Test URL isolated from DNS: `https://unify-landing-page.wild-recipe-8e20.workers.dev`.
+- **Sanity Studio**: hosted separately at `unify-landing.sanity.studio` (project `j4gu2dbr`, dataset `production`).
+- Email DNS (Google Workspace MX + Resend SPF/DKIM/DMARC) and the GSC verification TXT live in the Cloudflare zone — recoverable from the Cloudflare dashboard if needed.
+
+If the site goes down, check: (1) CF zone status is "Active", (2) the two CF nameservers are still set at CanSpace, (3) the worker has both Custom Domains bound, (4) `wrangler tail` is clean.
+
+---
+
+## Favicon set
+
+All favicons regenerate from one master: `public/assets/logo/new-unify-logo.png` (1024×1024 starburst, transparent, content-trimmed to `public/assets/logo/new-unify-logo-tight.png`).
+
+Outputs in `public/`: `favicon-32.png`, `favicon-96.png`, `favicon-192.png`, `apple-touch-icon.png` (180×180), `favicon.ico` (16/32/48 only, ~15 KB — rebuild with `node scripts/build-favicon-ico.mjs`; the old one embedded large frames and weighed 285 KB), `site.webmanifest`. Link tags are declared in `src/layouts/BaseLayout.astro`. Do NOT add a `favicon.svg` back.
+
+**To swap the logo**: replace `new-unify-logo.png`, re-trim with the Sharp script from commit `712a5f8`, regenerate each size with `sips -Z <n>` and the ICO with `png-to-ico`, then request indexing in Google Search Console.
 
 ---
 
 ## Section Notes — other pages
 
-### Contact (`src/pages/contact.astro`)
-- `bodyBg="#171616"`. Sections: ContactHero → ContactForm → CTABand.
-- Form posts to `/api/contact`. Success state hides form and shows `.cf-success`.
-
-### Partners (`src/pages/partners.astro`)
-- `bodyBg="#171616"`. Sections: PartnersHero → PartnerTestimonials → PartnersGrid → BecomePartner → CTABand.
-- Static detail pages at `/partners/[slug].astro` generated from `src/lib/partners.ts` (typed `Partner` interface, 18 partners).
-- BecomePartner form posts to `/api/partner-inquiry`.
-
-### Community (`src/pages/community.astro`)
-- `bodyBg="#171616"`. Sections: CommunityHero → CommunityStats → CommunityGallery → CommunityEventCTA → CTABand.
-
-### About (`src/pages/about.astro`)
-- `bodyBg="#FFFFFF"` (white — was previously ink/dark; flipped during the Framer-style rebuild).
-- Five sections: **AboutHero → AboutProblem → AboutValues → AboutOutro → CTABand.** No `AboutFounders` — the standalone founders section was retired and rolled into AboutHero.
-- **AboutHero** — split layout: 2-photo crossfade carousel left (`founders-portrait.avif` + `founders-portrait2.avif` with BACK / NEXT controls), text right with eyebrow "Our journey", H1 "Hi, we're Cedric and Savar 👋", and the founders body copy.
-- **AboutHero top padding is intentionally tight** — `calc(67px + 1rem/1.5rem/2rem)` for mobile/tablet/desktop. Earlier it was `+4rem/+5rem/+6rem` and the photo+headline floated below ~100px of dead whitespace. Don't re-inflate.
-- **AboutProblem** — three-card "Settling in Canada feels harder than it should" with letter-by-letter SSR-split headline reveal. Cards: Scattered information, Doing it alone, No clear roadmap (third card has `span: "full"`).
-- **AboutValues** — pill "Our Promises" + headline "You can trust *Unify.*" with letter-reveal sweep, then three promise cards. **Letter reveal is opacity-only.** Per-letter structure preserved for the staggered sweep, but no `transform` on the letters — opacity-only animation removes the ~30 simultaneous transform-layer cost. `.done` class also drops the transitions after settle.
-- **AboutOutro** — final headline "Take the guesswork out of your newcomer journey with the full *Unify* experience." with per-word reveal, plus sub "Be the first to experience Unify and shape the future of newcomer support in Canada".
-- **AboutOutro animation is per-word slide-up, not per-letter.** 13 word spans, 90ms stagger, `transform: translateY(14px)` on px (not em — em forces font-size resolution per frame). Section adds `.done` class 2500ms after intersection so the browser releases the per-word compositor layers. Per-letter (78 spans) caused mid-animation jank around "with the full…" — do NOT revert.
+- **App store routing** - store URLs live in `src/lib/app-links.ts` (Android package `com.anonymous.unifyfrontend`). BaseLayout's inline `<head>` script sets `html[data-platform]` to `ios` (iPhone/iPad), `android`, or `web`, and on `astro:page-load` points every `a[data-store-link]` at the phone's store. Those links default to `/download` (`src/pages/download.astro`, prerendered, noindex, out of the sitemap): it forwards phones to their store and shows both badges, a QR code (`public/assets/qr-download.svg`), and the web app elsewhere.
+- **Contact** (`src/pages/contact.astro`) — `bodyBg="#171616"`. ContactHero → ContactForm → CTABand. Form posts to `/api/contact`; success state hides the form and shows `.cf-success`.
+- **Partners** (`src/pages/partners.astro`) — `bodyBg="#171616"`. PartnersHero → PartnerTestimonials → PartnersGrid → BecomePartner → CTABand. Static detail pages `/partners/[slug].astro` generated from `src/lib/partners.ts` (typed `Partner`, 18 partners). BecomePartner posts to `/api/partner-inquiry`.
+- **Events** (`src/pages/events/`) — SSR, `bodyBg="#171616"`. Design contract: `DESIGN.md` (direction B "Agenda", decisions in `.design/decisions.md`). EventsHero (Gather photo → ink band carrying **featured** events: `is_featured`, any host, set by hand in the Supabase Table Editor; band hidden when none) → EventsAgenda (only rows with `partner_slug`; grouped This week / Next week / month; topic = crawler `genre`, partner chips; sidebar calendar + event partners linking to `/partners/[slug]`; `?genre=&partner=&day=` pre-filter, canonical stays `/events`) → CTABand. Detail `/events/<id>-<slug>`: stale slug 301s, unknown id → `/events`, past events stay up with an "ended" state + `noindex`, `Event` JSON-LD (no price — the crawler has none). `partner_slug` is stamped by the Unify-Web-App `events-crawler` from `Source.partnerSlug` (landing partner slugs); host line is "Department · Partner" (`partnerLabel`: full names, SFU stays "SFU"). Hero stats confirmed by Savar (2026-09-25). The header photo is served at 800/1280/1920/2560w from `scripts/build-events-hero-images.mjs`; rerun it if the photo changes.
+- **Community** — archived: `src/pages/_community.astro` (underscore = unrouted) and its `Community*` sections stay on disk; `public/_redirects` 301s `/community` → `/events`. To restore, rename the page back and drop that redirect line.
+- **Resources** (`src/pages/resources.astro` + `resources/[slug].astro`) — resources are typed objects in `src/lib/resources.ts` (6 entries), each with a `youtubeId` that is the **11-character video ID only, never a full URL**. Cards derive thumbnails; `[slug].astro` derives the embed iframe. Embed src: `https://www.youtube-nocookie.com/embed/{youtubeId}?rel=0&modestbranding=1&enablejsapi=1` — keep all three deliberate choices (`nocookie` domain, `rel=0&modestbranding=1`, `enablejsapi=1`). IDs are case-sensitive with confusable glyphs — transcribe carefully and verify the player renders.
+- **Programmatic guide clusters** (`/teer`, `/health-card`, `/drivers-licence`, `/credentials`) — the non-brand SEO engine. Each is one typed data file in `src/lib/` (`teer.ts`, `health-coverage.ts`, `licence-exchange.ts`, `credentials.ts`), one hub `index.astro`, and one `[slug].astro` detail route, all prerendered, all emitting `BreadcrumbList` + `FAQPage` JSON-LD and linking to `/` with the anchor "newcomer settlement app". Every cluster except `/teer` shares `src/styles/cluster.css` (`.cl-*` classes; a `.cl-pill` wraps inside a `.cl-card` because some hold a whole phrase and overflowed 320px phones; `.cl-table--fit` for 2-column tables that must fit a phone, `.cl-table--hub` + `.cl-col-extra` to drop repeated columns under 600px). Facts carry a `lastVerified` month and an official source; when a rule changes, edit the entry and the date, never the template. `/teer/[tier]` builds its `<title>`/H1 from the live NOC count in `src/lib/noc-2021.ts`, which is GENERATED by `scripts/build-noc-data.mjs` from the Statistics Canada NOC 2021 CSV (do not hand-edit).
+  - **`/credentials/[profession]`** — 15 regulated professions (nurses, doctor, pharmacist, dentist, physio, med lab tech, engineer, accountant, lawyer, teacher, ECE, social worker, electrician, plumber), each with steps, exams, and the regulator in all 13 provinces and territories (fixed order BC … NU). `required: false` marks rows where the job is not regulated or the trade is voluntary; `regulatedCount()` drives the "N of 13" pill, and `regulatedLabel` overrides it where the count misleads (accountant: only the CPA title is regulated). `credentialForNoc()` adds a "Trained abroad? How to get licensed" link to matching rows on every `/teer/[tier]` job list, so keep each profession's `nocCodes` exact. Entries carry a researcher `confidence`; re-verify "medium" ones first. Research was done in Sept 2026 against regulator sites; several regulators (EGBC, PEO, CPA Ontario, yukon.ca, gov.nu.ca) block automated reads.
+  - **`/canadian-resume`** — a single pillar page (not a cluster) with its content in `src/lib/canadian-resume.ts`, sourced from Job Bank, IRCC, the Ontario Human Rights Commission, and Ontario's ESA job-posting rules. `/resources/how-to-write-a-resume` links to it via the `relatedGuide` field on `Resource`, so the video and the written guide do not compete.
+  - **`/new-to-canada`** — the first-30-days checklist pillar (`src/pages/new-to-canada/index.astro`, content in `src/lib/new-to-canada.ts`). It is the hub that links out to every other hub, and the long-term target for the "new to canada" / "newcomers to canada" head terms (see `docs/keyword-research-2026-09.md`). Each step has an official source and an optional Unify guide link. The page has one small island: ticks persist in `localStorage` (`unify-new-to-canada-v1`) and the audience filter is CSS-only (`:has()`); the spec is `tests/new-to-canada.spec.ts`. Point partner backlinks here.
+  - **`/who-is-a-newcomer`** — definition page (`src/pages/who-is-a-newcomer/index.astro`, content in `src/lib/newcomer-definition.ts`): how the CRA, the FCAC no-cost account Commitment, banks, IRCC services, LINC, StatCan, mortgage insurers, B.C., and citizenship each define a newcomer. The per-bank windows are read from `src/lib/newcomer-banking.ts` (single source), so update banks there. Do not add a "60 months" mortgage-insurer rule: the insurers' own pages dropped it.
+  - **`/newcomer-benefits`** — benefits hub (`src/pages/newcomer-benefits/index.astro`, content in `src/lib/newcomer-benefits.ts`): federal payments, provincial payments, free services, what newcomers do not get yet, and a myth fact check ("Welcome Canada" $500 is GM's car discount; the "$7,500 tax credit" is the multigenerational home renovation credit). Amounts are for July 2026 to June 2027: update them every July. The GST/HST credit is now the Canada Groceries and Essentials Benefit (July 2026); its 25% increase is one-time, not yearly.
+  - **`/banking`** — a single pillar page (`src/pages/banking/index.astro`, content in `src/lib/newcomer-banking.ts`): documents, the federal right to a basic account (FCAC), and the newcomer packages of the major banks compared in one format. **RBC is a Unify partner**: keep the disclosure next to the comparison table, and keep every bank's row to the same fields (no extra praise for any bank). Bank offers change often; re-check `lastVerified` rows against each bank's page before relying on them.
+  - New hubs go in the Footer `navigate[]`, `public/llms.txt`, `tests/smoke.spec.ts`, and `docs/newcomer-coverage-map.md`. The weekly blog automation now picks **gap topics first** from `docs/newcomer-coverage-map.md` and limits hub spokes to about 1 post in 4 (see `docs/weekly-blog-automation.md`).
+- **404** (`src/pages/404.astro`) — branded, normal layout, `noindex`, cards to the nine guide hubs, CTABand. **Unknown URLs must answer 404, never redirect:** an unknown blog slug or event id used to 302 to its list page, which Google files as a soft 404. Unknown blog slug → `Astro.rewrite("/404")` (the `LEGACY_SLUG_REDIRECTS` 301 map is checked first and stays). Unknown event id or a path that is not `<id>-<slug>` → the same rewrite. An id past Postgres `integer` range is rejected before the fetch (PostgREST would answer 400). A zero-padded id 301s to the canonical URL. An event that has **ended** still renders its own page (banner + links back, people open shared links) but with status 404 and `noindex`; `middleware.ts` edge-caches that 404 because it carries `s-maxage`, while the branded 404 sets no `Cache-Control` and is never stored. A Supabase error on an event page is not a 404: it 302s to `/events`. Guarded by `tests/not-found.spec.ts`, `tests/redirects.spec.ts` and the "event detail status codes" block in `tests/events.spec.ts`.
+- **What's new** (`src/pages/whats-new.astro`, prerendered) — changelog of app updates. Entries are a plain list in `src/lib/whats-new.ts` (date, title, one sentence, optional link); the page sorts newest first, so add an entry anywhere. Only list what is live, keep copy plain, no em dashes, web app links on `app.unifysocial.ca`. Linked from the footer and from the homepage PlatformBand.
+- **About** (`src/pages/about.astro`) — `bodyBg="#FFFFFF"`. AboutHero → AboutProblem → AboutValues → AboutOutro → CTABand. No `AboutFounders` (rolled into AboutHero — 2-photo crossfade carousel + founders copy). AboutHero top padding is intentionally tight; don't re-inflate. Reveal animations are finely tuned (AboutValues = opacity-only letter sweep; AboutOutro = per-word slide-up, NOT per-letter — per-letter caused mid-animation jank) — check git history before retiming.
 
 ---
 
 ## Key Principle
 
 Content-heavy, interaction-light. Preserve low JS, fast load, strong SEO. Don't code against Astro's strengths.
+
+---
+
+## SEO Infrastructure
+
+SEO machinery (sitemap, robots, canonical/og/twitter meta, JSON-LD schemas, edge redirects, OG card) shipped in SEO Sprint v2 (May 2026). Full architecture, schema map, footguns, and the Day 15 / Day 30 check-in triggers live in [`docs/seo-retro.md`](docs/seo-retro.md) — read it before touching anything SEO-related.
+
+### Weekly blog automation (July 2026)
+
+A durable **cloud routine** (Claude Code on the web, Sunday `31 8 * * 0` PT) pulls Google Search Console demand via the Search Analytics API, writes a post, picks a Pexels photo for the thumbnail, and **hard auto-publishes** to Sanity, then emails a summary. It is unattended (no `AskUserQuestion`). Full design + runbook + one-time setup live in [`docs/weekly-blog-automation.md`](docs/weekly-blog-automation.md), [`docs/weekly-blog-automation-setup.md`](docs/weekly-blog-automation-setup.md), and `docs/superpowers/{specs,plans}/2026-07-11-*` — read those before touching the automation. The human-facing skill is `.claude/skills/creating-seo-blog-posts`.
+
+- **Scripts:** `scripts/{gsc-fetch,list-post-slugs,fetch-pexels,notify-run,update-thumbnail}.mjs`. `create-post.mjs` has a slug-overwrite guard (refuses to `--publish` over an existing published slug unless `--force`) and refuses to commit without a valid `category`.
+- **`generate-post-thumbnail.mjs` has two modes:** `THUMB_BG=<photo>` → photo + brand overlay (bottom scrim + logo/red-rule/eyebrow/white headline); no `THUMB_BG` → the original white text card (fallback). Env-driven: `THUMB_EYEBROW`, `THUMB_HEADLINE` (max 2 lines), `THUMB_OUT`.
+- **Blog display images are `aspect-ratio: 16 / 9`** (post hero in `blog/[slug].astro`, featured slot in `blog/index.astro`). Do NOT reintroduce fixed pixel heights on `.post-hero-img` / `.bl-featured-img-wrap` — a fixed height with `aspect-ratio` set computes the *width* (e.g. `440px × 16/9 = 782px`) and overflows/crops the branded thumbnails. Grid columns holding these images use `minmax(0, 1fr)`.
+- **Routine env** needs `SANITY_WRITE_TOKEN`, `GCP_SA_KEY_B64`, `GSC_SITE_URL=sc-domain:unifysocial.ca`, `PEXELS_API_KEY`, `RESEND_API_KEY`, `NOTIFY_TO_EMAIL`, plus allowed domains `api.sanity.io` / `api.resend.com` / `api.pexels.com` / `images.pexels.com`. The routine's **setup script must be empty** — it runs outside the cloned repo, so deps install in the runbook (`npm install --include=dev`), not the setup script.
